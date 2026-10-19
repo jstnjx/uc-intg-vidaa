@@ -12,6 +12,13 @@ STATE_FAKE_SLEEP = "fake_sleep_0"
 
 TOKEN_FILE = "vidaa_tokens.json"
 
+# Access-token renewal (seconds). The TV issues short-lived access tokens
+# (2-7 days depending on firmware) and a ~30-day refresh token.
+TOKEN_CHECK_INTERVAL = 15 * 60  # how often the poll loop looks at token age
+TOKEN_RETRY_INTERVAL = 30 * 60  # back-off after a failed renewal
+TOKEN_REFRESH_MARGIN = 12 * 3600  # renew when less than this is left
+TOKEN_REFRESH_MAX_AGE = 24 * 3600  # renew at least this often regardless
+
 # Simple command name -> VIDAA key code
 KEY_COMMANDS = {
     "POWER": "KEY_POWER",

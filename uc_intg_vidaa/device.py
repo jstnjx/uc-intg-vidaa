@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from typing import Any
 
 from ucapi_framework import PollingDevice
@@ -23,6 +24,10 @@ from uc_intg_vidaa.const import (
     KNOWN_APPS,
     POLL_INTERVAL,
     STATE_FAKE_SLEEP,
+    TOKEN_CHECK_INTERVAL,
+    TOKEN_REFRESH_MARGIN,
+    TOKEN_REFRESH_MAX_AGE,
+    TOKEN_RETRY_INTERVAL,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -48,6 +53,8 @@ class VidaaDevice(PollingDevice):
         self._sources: list[dict[str, Any]] = []
         self._apps: list[dict[str, Any]] = []
         self._device_info_fetched: bool = False
+        self._next_token_check: float = 0.0
+        self._last_token_refresh: float = time.monotonic()
 
     @property
     def identifier(self) -> str:
@@ -205,11 +212,65 @@ class VidaaDevice(PollingDevice):
             await self._update_state()
             self._state = "ON" if self._tv_on else "OFF"
             self.push_update()
+            await self._maybe_refresh_token()
         except Exception as err:
             _LOG.debug("[%s] Poll error: %s", self.log_id, err)
             self._tv_on = False
             self._state = "OFF"
             self.push_update()
+
+    async def _maybe_refresh_token(self) -> None:
+        """Renew the access token while the TV's broker is reachable.
+
+        The TV only hands out a new access token to a connected client, so the
+        renewal has to happen before the old one expires. This runs from the
+        poll loop (the TV's broker also answers in fast standby / fake sleep)
+        and renews when less than TOKEN_REFRESH_MARGIN is left, or at least
+        every TOKEN_REFRESH_MAX_AGE in case the TV shortens lifetimes.
+        """
+        if not self._tv or not self._tv.is_connected:
+            return
+        now = time.monotonic()
+        if now < self._next_token_check:
+            return
+        self._next_token_check = now + TOKEN_CHECK_INTERVAL
+
+        try:
+            status = await asyncio.to_thread(
+                get_token_storage().get_token_status,
+                self._device_config.mac or None,
+                self._device_config.host,
+                self._device_config.port,
+            )
+        except Exception as err:
+            _LOG.debug("[%s] Token status lookup failed: %s", self.log_id, err)
+            return
+
+        if not status.get("has_token") or not status.get("refresh_valid"):
+            return
+
+        access_left = status.get("access_expires_in", 0)
+        age = now - self._last_token_refresh
+        if access_left > TOKEN_REFRESH_MARGIN and age < TOKEN_REFRESH_MAX_AGE:
+            return
+
+        _LOG.info(
+            "[%s] Renewing access token (%.1fh left, refresh token valid %.1fd)",
+            self.log_id,
+            access_left / 3600,
+            status.get("refresh_expires_in", 0) / 86400,
+        )
+        try:
+            ok = await self._tv.async_refresh_token(timeout=10)
+        except Exception as err:
+            _LOG.debug("[%s] Token refresh error: %s", self.log_id, err)
+            ok = False
+        if ok:
+            self._last_token_refresh = now
+            _LOG.info("[%s] Access token renewed", self.log_id)
+        else:
+            _LOG.warning("[%s] Token renewal failed, will retry", self.log_id)
+            self._next_token_check = now + TOKEN_RETRY_INTERVAL
 
     async def _update_state(self) -> None:
         state = await self._tv.async_get_state(timeout=3)
